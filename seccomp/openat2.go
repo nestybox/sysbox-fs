@@ -48,6 +48,10 @@ const (
 	RESOLVE_CACHED        = 0x20
 )
 
+// Size of the first version of struct open_how (OPEN_HOW_SIZE_VER0 in
+// linux/openat2.h): flags, mode and resolve.
+const openHowSizeVer0 = 24
+
 // openat2SyscallInfo holds the parsed arguments for openat2 syscall
 type openat2SyscallInfo struct {
 	syscallCtx           // syscall generic info

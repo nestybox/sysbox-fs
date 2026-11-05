@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -1298,6 +1299,15 @@ func (t *syscallTracer) processOpenat2(
 
 	dirfd := int32(req.Data.Args[0])
 	howSize := int(req.Data.Args[3])
+
+	// The kernel fails a call whose open_how size is below the first version
+	// of the struct (EINVAL) or above a page (E2BIG) before it reads the
+	// struct, so let it. Reading such a size here would index an empty result
+	// (size 0) or allocate without a bound (a large size). Either one crashes
+	// sysbox-fs, and with it every container on the host.
+	if howSize < openHowSizeVer0 || howSize > os.Getpagesize() {
+		return t.createContinueResponse(req.ID), nil
+	}
 
 	// Extract "path" syscall argument.
 	parsedArgs, err := t.memParser.ReadSyscallStringArgs(
