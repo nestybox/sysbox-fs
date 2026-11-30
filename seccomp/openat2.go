@@ -48,6 +48,29 @@ const (
 	RESOLVE_CACHED        = 0x20
 )
 
+// Size of the first version of struct open_how (OPEN_HOW_SIZE_VER0 in
+// linux/openat2.h): flags, mode and resolve.
+const openHowSizeVer0 = 24
+
+// openat2NeedsEmulation reports whether an openat2 call with the given
+// open_how.resolve flags may need sysbox-fs to open the file.
+//
+// processOpenat2() emulates a call only when its path is under a sysbox-fs
+// mount. It then reopens the file without RESOLVE_NO_XDEV,
+// RESOLVE_NO_MAGICLINKS and RESOLVE_NO_SYMLINKS, which the sysbox-fs
+// overmounts on /proc and /sys can trip (runc's overmount check uses
+// RESOLVE_NO_XDEV). Without those flags the kernel crosses the overmounts,
+// as it does for openat(2), which is not trapped. RESOLVE_BENEATH only
+// confines the lookup to the subtree under dirfd. The emulation drops it too,
+// because it reopens the file by its absolute path; in the kernel, the call
+// keeps the confinement that the caller asked for.
+//
+// Any other flag, including flags added to the kernel later, needs the full
+// handler.
+func openat2NeedsEmulation(resolve uint64) bool {
+	return resolve&^RESOLVE_BENEATH != 0
+}
+
 // openat2SyscallInfo holds the parsed arguments for openat2 syscall
 type openat2SyscallInfo struct {
 	syscallCtx           // syscall generic info

@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -485,6 +486,13 @@ func (t *syscallTracer) connHandler(c *net.UnixConn) {
 			continue
 		}
 
+		// Answer the notifications that need no emulation in this loop. For
+		// those, the hand-off to a new goroutine costs more than the answer.
+		if resp := t.processInline(req); resp != nil {
+			_ = libseccomp.NotifRespond(libseccomp.ScmpFd(fd), resp)
+			continue
+		}
+
 		// Process the incoming syscall and obtain response for seccomp-tracee.
 		go t.process(req, fd, cntrID)
 	}
@@ -492,6 +500,36 @@ func (t *syscallTracer) connHandler(c *net.UnixConn) {
 	t.seccompSessionDelete(session)
 
 	c.Close()
+}
+
+// processInline returns the response to a notification that needs no
+// emulation, or nil if the notification needs process(). It runs in the
+// seccomp-fd polling loop, so it only reads the syscall's own arguments, and
+// it leaves anything unusual to process().
+func (t *syscallTracer) processInline(req *sysRequest) *sysResponse {
+	if t.syscalls[seccompArchSyscallPair{req.Data.Arch, req.Data.Syscall}] != "openat2" {
+		return nil
+	}
+
+	// The kernel accepts an open_how size from the first version of the
+	// struct, which holds the resolve flags, up to a page. Leave any other
+	// size to process().
+	howSize := int(req.Data.Args[3])
+	if howSize < openHowSizeVer0 || howSize > os.Getpagesize() {
+		return nil
+	}
+	parsedArgs, err := t.memParser.ReadSyscallBytesArgs(
+		req.Pid,
+		[]memParserDataElem{{req.Data.Args[2], openHowSizeVer0, nil}},
+	)
+	if err != nil || len(parsedArgs) != 1 || len(parsedArgs[0]) != openHowSizeVer0 {
+		return nil
+	}
+	if openat2NeedsEmulation(binary.LittleEndian.Uint64([]byte(parsedArgs[0])[16:24])) {
+		return nil
+	}
+
+	return t.createContinueResponse(req.ID)
 }
 
 func (t *syscallTracer) process(
@@ -1299,20 +1337,10 @@ func (t *syscallTracer) processOpenat2(
 	dirfd := int32(req.Data.Args[0])
 	howSize := int(req.Data.Args[3])
 
-	// Extract "path" syscall argument.
-	parsedArgs, err := t.memParser.ReadSyscallStringArgs(
-		req.Pid,
-		[]memParserDataElem{{req.Data.Args[1], unix.PathMax, nil}},
-	)
-	if err != nil {
-		return t.createErrorResponse(req.ID, syscall.EPERM), nil
-	}
-	path := parsedArgs[0]
-
 	// Extract "open_how" structure from process memory.
 	// The open_how struct has at least 3 fields: flags (u64), mode (u64), resolve (u64)
 	// We read the size specified by the caller to handle different struct versions.
-	parsedArgs, err = t.memParser.ReadSyscallBytesArgs(
+	parsedArgs, err := t.memParser.ReadSyscallBytesArgs(
 		req.Pid,
 		[]memParserDataElem{{req.Data.Args[2], howSize, nil}},
 	)
@@ -1330,6 +1358,24 @@ func (t *syscallTracer) processOpenat2(
 	} else {
 		return t.createErrorResponse(req.ID, syscall.EINVAL), nil
 	}
+
+	// Callers that only confine the lookup with RESOLVE_BENEATH, such as GNU
+	// tar during extraction, continue in the kernel before the path and the
+	// process attributes are read. See openat2NeedsEmulation(). Most of these
+	// calls get their answer earlier, from processInline().
+	if !openat2NeedsEmulation(resolve) {
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	// Extract "path" syscall argument.
+	parsedArgs, err = t.memParser.ReadSyscallStringArgs(
+		req.Pid,
+		[]memParserDataElem{{req.Data.Args[1], unix.PathMax, nil}},
+	)
+	if err != nil {
+		return t.createErrorResponse(req.ID, syscall.EPERM), nil
+	}
+	path := parsedArgs[0]
 
 	si := &openat2SyscallInfo{
 		syscallCtx: syscallCtx{
